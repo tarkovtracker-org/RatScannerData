@@ -33,6 +33,7 @@ TESSDATA_BASE_URL = f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_f
 TESSDATA_LICENSE_URL = (
     f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{TESSDATA_REF}/LICENSE"
 )
+IMAGE_ACCEPT = "image/webp,image/png"
 UNKNOWN_IMAGE_URL = "https://assets.tarkov.dev/unknown-item-base-image.webp"
 # Every download, including URLs read from the catalog or passed via CLI, must target one of these.
 ALLOWED_SOURCE_HOSTS = frozenset(
@@ -190,7 +191,7 @@ def load_catalog(
 
 def png_from_image(content: bytes, source: str) -> tuple[bytes, int, int, bool]:
     try:
-        with Image.open(io.BytesIO(content)) as image:
+        with Image.open(io.BytesIO(content), formats=("PNG", "WEBP")) as image:
             image.load()
             if image.width <= 0 or image.height <= 0:
                 raise ValueError(f"Image has invalid dimensions: {source}")
@@ -218,7 +219,7 @@ def build_icon_group(
 ) -> list[dict[str, Any]]:
     global _completed_icons
 
-    source_content = fetch_bytes(source_url, accept="image/webp,image/png,image/*")
+    source_content = fetch_bytes(source_url, accept=IMAGE_ACCEPT)
     png, width, height, has_transparency = png_from_image(source_content, source_url)
     if width % 63 != 1 or height % 63 != 1:
         raise ValueError(
@@ -309,7 +310,7 @@ def install_maps(data_directory: Path) -> dict[str, Any]:
 
 
 def install_unknown_icon(data_directory: Path) -> dict[str, Any]:
-    source = fetch_bytes(UNKNOWN_IMAGE_URL, accept="image/webp,image/png,image/*")
+    source = fetch_bytes(UNKNOWN_IMAGE_URL, accept=IMAGE_ACCEPT)
     png, width, height, has_transparency = png_from_image(source, UNKNOWN_IMAGE_URL)
     write_bytes_atomic(data_directory / "unknown.png", png)
     return {

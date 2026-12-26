@@ -33,6 +33,15 @@ tarkov.dev.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for sources and license
 details.
 
+## Image inputs
+
+The builder accepts only PNG and WebP bytes for icons and the placeholder,
+regardless of the URL extension. It converts pixels to RGBA without using
+Pillow ImageMath. Keep integer ImageMath division and modulo out of this path
+while the pinned version is affected by
+[GHSA-rr9w-vmjp-9cg9](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9).
+Update the pin and wheel hashes when a fixed release is available.
+
 ## Build locally
 
 Requires Python 3.11 or later (Pillow 13 no longer supports Python 3.10).
@@ -53,7 +62,7 @@ Outputs are written under `build/` and remain untracked.
 
 Pull requests run hash-locked dependency installation, linting, and offline tests
 without downloading upstream data or creating releases. The tests check the
-patched Pillow pin, PNG/WebP conversion, transparency, slot geometry, and a
+Pillow pin, PNG/WebP conversion, transparency, slot geometry, and a
 deterministic bundle validated independently.
 
 The `Build data bundle` workflow supports:

@@ -62,6 +62,12 @@ class DecoderTests(unittest.TestCase):
         )
         self.assertEqual((width, height, transparent), (64, 64, False))
 
+    def test_tiff_is_rejected_even_with_a_webp_url(self) -> None:
+        output = io.BytesIO()
+        Image.new("I", (64, 64), 42).save(output, format="TIFF")
+        with self.assertRaisesRegex(ValueError, "Could not decode image"):
+            build_data.png_from_image(output.getvalue(), "https://assets.tarkov.dev/icon.webp")
+
     def test_invalid_image_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             build_data.png_from_image(b"not an image", "fixture")
