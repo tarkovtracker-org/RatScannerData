@@ -13,6 +13,18 @@ placeholder are recorded in the manifest and omitted from template matching.
 Publishing the same placeholder under many item IDs would create ambiguous,
 incorrect scan results.
 
+An item whose image tarkov.dev answers with "not found", twice, is handled by what the
+latest release holds:
+
+- a new item that never had an icon is left out, listed in the manifest's `skippedItems`
+  with the reason `upstream image not found`, and named in a workflow warning and the
+  release notes;
+- an item that already has a published icon stops the build, and so do more than 25 new
+  items without an image (`--max-missing-icons`);
+- without `--published-manifest`, as in a plain local build, any missing image stops it.
+
+Every other download, decoding or geometry failure still stops the build.
+
 ## Bundle contents
 
 `Data.zip` preserves RatScanner's established package contract:

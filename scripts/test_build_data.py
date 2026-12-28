@@ -9,6 +9,7 @@ import json
 import re
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -100,7 +101,12 @@ class DecoderTests(unittest.TestCase):
         ):
             output = Path(temporary) / "bundle"
             arguments = argparse.Namespace(
-                output=output, catalog_url=build_data.CATALOG_URL, workers=1, minimum_icons=1
+                output=output,
+                catalog_url=build_data.CATALOG_URL,
+                workers=1,
+                minimum_icons=1,
+                published_manifest=None,
+                max_missing_icons=25,
             )
             archive = build_data.build(arguments)
             first = archive.read_bytes()
@@ -122,6 +128,164 @@ class DecoderTests(unittest.TestCase):
                 for entry in bundle.infolist():
                     self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
             self.assertEqual(build_data.build(arguments).read_bytes(), first)
+
+
+class DownloadErrorTests(unittest.TestCase):
+    URL = "https://assets.tarkov.dev/item-base-image.webp"
+
+    def fetch_with(self, *codes: int) -> tuple[Exception, int]:
+        errors = [urllib.error.HTTPError(self.URL, code, "error", {}, None) for code in codes]
+        with (
+            patch.object(build_data.urllib.request, "urlopen", side_effect=errors) as urlopen,
+            patch.object(build_data.time, "sleep"),
+            self.assertRaises(build_data.DownloadError) as raised,
+        ):
+            build_data.fetch_bytes(self.URL)
+        return raised.exception, urlopen.call_count
+
+    def test_not_found_names_the_url_and_is_not_retried_in_place(self) -> None:
+        for code in (404, 410):
+            error, calls = self.fetch_with(code)
+            self.assertIsInstance(error, build_data.SourceNotFoundError)
+            self.assertIn(self.URL, str(error))
+            self.assertEqual(calls, 1)
+
+    def test_other_http_errors_are_never_treated_as_missing(self) -> None:
+        for codes, expected_calls in (((403,), 1), ((503,) * 5, 5)):
+            error, calls = self.fetch_with(*codes)
+            self.assertNotIsInstance(error, build_data.SourceNotFoundError)
+            self.assertIn(self.URL, str(error))
+            self.assertEqual(calls, expected_calls)
+
+
+class MissingImageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.stderr = io.StringIO()
+
+    @staticmethod
+    def url(item_id: str) -> str:
+        return f"https://assets.tarkov.dev/{item_id}-base-image.webp"
+
+    def run_build(
+        self,
+        failures: dict[str, list[Exception]],
+        published: list[str] | None,
+        max_missing_icons: int = 25,
+    ) -> Path:
+        """Build items a, b and c, raising each item's queued failures before its image."""
+
+        queued = {self.url(item_id): list(errors) for item_id, errors in failures.items()}
+        catalog = {
+            "data": {
+                "items": [
+                    {"id": item_id, "baseImageLink": self.url(item_id), "width": 1, "height": 1}
+                    for item_id in "abc"
+                ]
+            }
+        }
+        sources = {
+            build_data.CATALOG_URL: json.dumps(catalog).encode(),
+            build_data.MAPS_URL: json.dumps([{"normalizedName": "customs", "maps": []}]).encode(),
+            f"{build_data.TESSDATA_BASE_URL}/eng.traineddata": b"x" * 100_000,
+            build_data.TARKOV_DEV_LICENSE_URL: b"MIT fixture",
+            build_data.TESSDATA_LICENSE_URL: b"Apache fixture",
+        }
+
+        def fetch(url: str, **_: object) -> bytes:
+            if queued.get(url):
+                raise queued[url].pop(0)
+            return sources.get(url) or image_bytes("RGBA", (10, 20, 30, 128))
+
+        manifest = None
+        if published is not None:
+            manifest = self.root / "published.json"
+            files = [{"path": f"icons/{item_id}.png"} for item_id in published]
+            manifest.write_text(json.dumps({"files": files}))
+        with (
+            patch.object(build_data, "fetch_bytes", side_effect=fetch),
+            patch.object(build_data, "OCR_LANGUAGES", {"eng": "eng"}),
+            patch.object(build_data.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(self.stderr),
+        ):
+            return build_data.build(
+                argparse.Namespace(
+                    output=self.root / "bundle",
+                    catalog_url=build_data.CATALOG_URL,
+                    workers=2,
+                    minimum_icons=1,
+                    published_manifest=manifest,
+                    max_missing_icons=max_missing_icons,
+                )
+            )
+
+    def assert_build_stops(self, message: str, *arguments: object) -> None:
+        with self.assertRaisesRegex(Exception, message):
+            self.run_build(*arguments)
+        self.assertFalse((self.root / "bundle/release/Data.zip").exists())
+        self.assertFalse((self.root / "bundle/release/manifest.json").exists())
+
+    @staticmethod
+    def not_found(times: int = 2) -> list[Exception]:
+        return [build_data.SourceNotFoundError("HTTP 404") for _ in range(times)]
+
+    def validate(self, archive: Path, manifest: Path | None) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            validate_archive.validate_archive(str(archive), 1, manifest and str(manifest))
+
+    def test_new_item_without_an_image_is_left_out_and_recorded(self) -> None:
+        archive = self.run_build({"c": self.not_found()}, ["a", "b"])
+        with zipfile.ZipFile(archive) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            self.assertNotIn("icons/c.png", bundle.namelist())
+        self.assertEqual(
+            manifest["skippedItems"],
+            [{"id": "c", "reason": "upstream image not found", "source": self.url("c")}],
+        )
+        self.assertEqual((manifest["catalogItemCount"], manifest["iconCount"]), (3, 2))
+        self.assertIn(self.url("c"), self.stderr.getvalue())
+        self.validate(archive, self.root / "published.json")
+
+    def test_item_that_had_a_published_icon_stops_the_build(self) -> None:
+        self.assert_build_stops("lost their image: c", {"c": self.not_found()}, ["a", "b", "c"])
+
+    def test_missing_image_without_a_published_manifest_stops_the_build(self) -> None:
+        self.assert_build_stops("no published manifest", {"c": self.not_found()}, None)
+
+    def test_too_many_missing_images_stop_the_build(self) -> None:
+        failures = {"b": self.not_found(), "c": self.not_found()}
+        self.assert_build_stops("maximum is 1", failures, ["a"], 1)
+
+    def test_image_found_on_the_second_check_is_included(self) -> None:
+        archive = self.run_build({"c": self.not_found(1)}, None)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertIn("icons/c.png", bundle.namelist())
+            self.assertEqual(json.loads(bundle.read("manifest.json"))["skippedItems"], [])
+
+    def test_any_other_download_failure_stops_the_build(self) -> None:
+        failures = {"c": [build_data.DownloadError("HTTP 503 for c")]}
+        self.assert_build_stops("HTTP 503", failures, ["a", "b"])
+
+    def test_validator_rejects_a_lost_or_unexplained_item(self) -> None:
+        archive = self.run_build({"c": self.not_found()}, ["a", "b"])
+        published = self.root / "published.json"
+        with self.assertRaisesRegex(ValueError, "need a published manifest"):
+            self.validate(archive, None)
+        published.write_text(json.dumps({"files": [{"path": "icons/c.png"}]}))
+        with self.assertRaisesRegex(ValueError, "lost their image"):
+            self.validate(archive, published)
+        with self.assertRaisesRegex(ValueError, "unknown reason"):
+            validate_archive.check_skipped_items([{"id": "c", "reason": "other"}], [], None)
+
+    def test_unusable_published_manifest_is_rejected(self) -> None:
+        path = self.root / "manifest.json"
+        for content in ("{}", "[]", '{"files": []}', "not json"):
+            path.write_text(content)
+            with self.assertRaises(ValueError):
+                build_data.load_published_icon_ids(path)
 
 
 if __name__ == "__main__":

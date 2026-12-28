@@ -34,6 +34,9 @@ TESSDATA_LICENSE_URL = (
     f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{TESSDATA_REF}/LICENSE"
 )
 IMAGE_ACCEPT = "image/webp,image/png"
+PLACEHOLDER_REASON = "generic unknown-item placeholder"
+MISSING_IMAGE_REASON = "upstream image not found"
+MISSING_IMAGE_RECHECK_SECONDS = 15
 UNKNOWN_IMAGE_URL = "https://assets.tarkov.dev/unknown-item-base-image.webp"
 # Every download, including URLs read from the catalog or passed via CLI, must target one of these.
 ALLOWED_SOURCE_HOSTS = frozenset(
@@ -71,6 +74,14 @@ _progress_lock = threading.Lock()
 _completed_icons = 0
 
 
+class DownloadError(RuntimeError):
+    """A download failed permanently; the message names the URL."""
+
+
+class SourceNotFoundError(DownloadError):
+    """The host answered that the requested file does not exist."""
+
+
 def sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
@@ -103,15 +114,17 @@ def fetch_bytes(
                 return response.read()
         except urllib.error.HTTPError as error:
             retryable = error.code == 429 or 500 <= error.code < 600
+            if error.code in (404, 410):
+                raise SourceNotFoundError(f"HTTP {error.code} for {url}") from error
             if not retryable or attempt == attempts:
-                raise
+                raise DownloadError(f"HTTP {error.code} for {url}") from error
             retry_after = error.headers.get("Retry-After")
             delay = (
                 float(retry_after) if retry_after and retry_after.isdigit() else 2 ** (attempt - 1)
             )
-        except (TimeoutError, urllib.error.URLError):
+        except (TimeoutError, urllib.error.URLError) as error:
             if attempt == attempts:
-                raise
+                raise DownloadError(f"Download failed for {url}: {error}") from error
             delay = 2 ** (attempt - 1)
         time.sleep(min(delay, 30))
 
@@ -164,7 +177,7 @@ def load_catalog(
             skipped_items.append(
                 {
                     "id": item_id,
-                    "reason": "generic unknown-item placeholder",
+                    "reason": PLACEHOLDER_REASON,
                     "source": image_url,
                 }
             )
@@ -264,28 +277,99 @@ def install_icons(
     items: list[dict[str, Any]],
     icons_directory: Path,
     workers: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Generate every icon and return the entries plus items whose image does not exist.
+
+    Only a "not found" answer that is repeated on a later check counts as missing. Any other
+    failure stops the build.
+    """
+
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in items:
         grouped.setdefault(item["baseImageLink"], []).append(item)
 
-    entries: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(
-                build_icon_group,
-                source_url,
-                grouped_items,
-                icons_directory,
-                len(items),
-            )
-            for source_url, grouped_items in grouped.items()
-        ]
-        for future in concurrent.futures.as_completed(futures):
-            entries.extend(future.result())
+    def run(source_urls: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+        entries: list[dict[str, Any]] = []
+        not_found: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    build_icon_group,
+                    source_url,
+                    grouped[source_url],
+                    icons_directory,
+                    len(items),
+                ): source_url
+                for source_url in source_urls
+            }
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    entries.extend(future.result())
+                except SourceNotFoundError:
+                    not_found.append(futures[future])
+        return entries, not_found
 
+    entries, not_found = run(list(grouped))
+    if not_found:
+        print(f"Checking {len(not_found)} missing image(s) again", flush=True)
+        time.sleep(MISSING_IMAGE_RECHECK_SECONDS)
+        recovered, not_found = run(sorted(not_found))
+        entries.extend(recovered)
+
+    missing_items = [
+        {"id": item["id"], "reason": MISSING_IMAGE_REASON, "source": source_url}
+        for source_url in not_found
+        for item in grouped[source_url]
+    ]
     entries.sort(key=lambda entry: entry["path"])
-    return entries
+    missing_items.sort(key=lambda item: item["id"])
+    return entries, missing_items
+
+
+def load_published_icon_ids(manifest_path: Path) -> set[str]:
+    """Return the item IDs that have an icon in an already published manifest."""
+
+    document = parse_json(manifest_path.read_bytes(), str(manifest_path))
+    files = document.get("files") if isinstance(document, dict) else None
+    if not isinstance(files, list):
+        raise ValueError(f"Published manifest has no file list: {manifest_path}")
+    icon_ids = {
+        entry["path"].removeprefix("icons/").removesuffix(".png")
+        for entry in files
+        if isinstance(entry, dict) and str(entry.get("path", "")).startswith("icons/")
+    }
+    if not icon_ids:
+        raise ValueError(f"Published manifest lists no icons: {manifest_path}")
+    return icon_ids
+
+
+def check_missing_items(
+    missing_items: list[dict[str, str]],
+    published_icon_ids: set[str] | None,
+    maximum_missing: int,
+) -> None:
+    """Stop the build unless every missing image is a new item that never had an icon."""
+
+    if not missing_items:
+        return
+    for item in missing_items:
+        print(f"Missing image: item {item['id']} from {item['source']}", file=sys.stderr)
+    count = len(missing_items)
+    if published_icon_ids is None:
+        raise ValueError(
+            f"{count} item image(s) are missing upstream and no published manifest was given "
+            "to show that they are new items"
+        )
+    lost = [item["id"] for item in missing_items if item["id"] in published_icon_ids]
+    if lost:
+        raise ValueError(
+            f"{len(lost)} item(s) in the published bundle lost their image: {', '.join(lost)}"
+        )
+    if count > maximum_missing:
+        raise ValueError(f"{count} item images are missing upstream; maximum is {maximum_missing}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        for item in missing_items:
+            print(f"::warning title=Item left out::{item['id']} has no image upstream", flush=True)
 
 
 def install_maps(data_directory: Path) -> dict[str, Any]:
@@ -506,6 +590,11 @@ def build(arguments: argparse.Namespace) -> Path:
     output_directory = arguments.output.resolve()
     data_directory = output_directory / "Data"
     release_directory = output_directory / "release"
+    published_icon_ids = (
+        load_published_icon_ids(arguments.published_manifest)
+        if arguments.published_manifest
+        else None
+    )
     reset_output_directory(output_directory)
     data_directory.mkdir()
     release_directory.mkdir()
@@ -535,7 +624,12 @@ def build(arguments: argparse.Namespace) -> Path:
         f"{len({item['baseImageLink'] for item in items})} unique sources",
         flush=True,
     )
-    icon_entries = install_icons(items, data_directory / "icons", arguments.workers)
+    icon_entries, missing_items = install_icons(items, data_directory / "icons", arguments.workers)
+    check_missing_items(missing_items, published_icon_ids, arguments.max_missing_icons)
+    if len(icon_entries) < arguments.minimum_icons:
+        raise ValueError(
+            f"Only {len(icon_entries)} icons were generated; minimum is {arguments.minimum_icons}"
+        )
 
     manifest = write_manifest(
         data_directory,
@@ -544,7 +638,7 @@ def build(arguments: argparse.Namespace) -> Path:
         catalog_content=catalog_content,
         icon_entries=icon_entries,
         other_entries=other_entries,
-        skipped_items=skipped_items,
+        skipped_items=sorted(skipped_items + missing_items, key=lambda item: item["id"]),
     )
     archive_path = release_directory / "Data.zip"
     print("Creating deterministic Data.zip", flush=True)
@@ -552,11 +646,12 @@ def build(arguments: argparse.Namespace) -> Path:
     archive_digest = sha256_bytes(archive_path.read_bytes())
     checksum = f"{archive_digest}  Data.zip\n".encode("ascii")
     write_bytes_atomic(release_directory / "Data.zip.sha256", checksum)
-    validate_output(data_directory, archive_path, len(items))
+    validate_output(data_directory, archive_path, len(icon_entries))
 
     print(
         "Build complete: "
-        f"{len(items)} icons ({len(skipped_items)} placeholders skipped), "
+        f"{len(icon_entries)} icons ({len(skipped_items)} placeholders skipped, "
+        f"{len(missing_items)} without an upstream image), "
         f"content {manifest['contentSha256']}, "
         f"archive {archive_digest}",
         flush=True,
@@ -590,6 +685,17 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=4_000,
         help="Abort if the catalog contains fewer icons (default: 4000)",
+    )
+    parser.add_argument(
+        "--published-manifest",
+        type=Path,
+        help="manifest.json of the latest release; without it any missing image stops the build",
+    )
+    parser.add_argument(
+        "--max-missing-icons",
+        type=int,
+        default=25,
+        help="Abort if more new items than this have no upstream image (default: 25)",
     )
     return parser.parse_args()
 

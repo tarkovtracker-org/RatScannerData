@@ -92,11 +92,31 @@ jobs:
           python -m compileall -q scripts
           python -m unittest discover -s scripts -p 'test_*.py' -q
 
+      - name: Fetch the published manifest
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="$RUNNER_TEMP/published"
+          mkdir -p "$published"
+          if gh release download --repo "$GITHUB_REPOSITORY" \
+              --pattern manifest.json --dir "$published"; then
+            echo "manifest=${published}/manifest.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No published manifest. Any missing item image will stop this build."
+          fi
+
       - name: Build Data.zip
-        run: python scripts/build_data.py
+        env:
+          PUBLISHED_MANIFEST: ${{ steps.published.outputs.manifest }}
+        run: python scripts/build_data.py ${PUBLISHED_MANIFEST:+--published-manifest "$PUBLISHED_MANIFEST"}
 
       - name: Validate Data.zip independently
-        run: python scripts/validate_archive.py build/release/Data.zip
+        env:
+          PUBLISHED_MANIFEST: ${{ steps.published.outputs.manifest }}
+        run: python scripts/validate_archive.py build/release/Data.zip ${PUBLISHED_MANIFEST:+--published-manifest "$PUBLISHED_MANIFEST"}
 
       - name: Retain validated bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -157,6 +177,13 @@ jobs:
           Sources and checksums are recorded in manifest.json. Item images are
           third-party, game-derived assets obtained through tarkov.dev for
           item-recognition compatibility. See THIRD_PARTY_NOTICES.md."
+          left_out="$(jq -r '.skippedItems[]
+            | select(.reason == "upstream image not found") | "- " + .id' \
+            build/release/manifest.json)"
+          if [[ -n "$left_out" ]]; then
+            notes+=$'\n\nNew items left out because tarkov.dev has no image for them yet:\n'
+            notes+="$left_out"
+          fi
           args=(
             release create "$tag"
             build/release/Data.zip
