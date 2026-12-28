@@ -12,7 +12,8 @@ import zipfile
 from pathlib import PurePosixPath
 
 MISSING_IMAGE_REASON = "upstream image not found"
-KNOWN_SKIP_REASONS = {"generic unknown-item placeholder", MISSING_IMAGE_REASON}
+PLACEHOLDER_REASON = "generic unknown-item placeholder"
+KNOWN_SKIP_REASONS = {PLACEHOLDER_REASON, MISSING_IMAGE_REASON}
 SAFE_ICON = re.compile(r"^icons/[A-Za-z0-9_-]+\.png$")
 REQUIRED = {
     "maps.json",
@@ -38,6 +39,7 @@ def check_against_published(
     """Accept left-out and reused items only when the published bundle backs them up."""
 
     left_out = set()
+    placeholders = set()
     for item in skipped_items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             raise ValueError(f"Invalid skipped item: {item!r}")
@@ -48,22 +50,27 @@ def check_against_published(
             raise ValueError(f"Item {item['id']} is both skipped and present")
         if item["reason"] == MISSING_IMAGE_REASON:
             left_out.add(path)
+        else:
+            placeholders.add(path)
     reused = {path for path, entry in entries.items() if entry.get("reusedFromPublishedBundle")}
-    if not left_out and not reused:
-        return
-    if len(warnings) != bool(left_out) + bool(reused):
-        raise ValueError("Manifest warnings do not cover the left-out and reused items")
-    named = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(warnings)))
-    unnamed = sorted(path for path in left_out if PurePosixPath(path).stem not in named)
-    if unnamed:
-        raise ValueError(f"Left-out items are not named in the warnings: {unnamed[:5]}")
-    if published_bundle is None:
+    published: dict[str, str] = {}
+    if published_bundle is not None:
+        with zipfile.ZipFile(published_bundle, "r") as archive:
+            published = {
+                entry["path"]: entry["sha256"]
+                for entry in json.loads(archive.read("manifest.json"))["files"]
+            }
+    elif left_out or reused:
         raise ValueError("Left-out or reused items need a published bundle to compare with")
-    with zipfile.ZipFile(published_bundle, "r") as archive:
-        published = {
-            entry["path"]: entry["sha256"]
-            for entry in json.loads(archive.read("manifest.json"))["files"]
-        }
+    # Without a published bundle, any placeholder item may have lost an icon.
+    replaced = placeholders & published.keys() if published_bundle else placeholders
+    if len(warnings) != bool(left_out) + bool(reused) + bool(replaced):
+        raise ValueError("Manifest warnings do not match the left-out, reused and lost icons")
+    named = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(warnings)))
+    must_name = left_out | (replaced if published_bundle else set())
+    unnamed = sorted(path for path in must_name if PurePosixPath(path).stem not in named)
+    if unnamed:
+        raise ValueError(f"Items without an icon are not named in the warnings: {unnamed[:5]}")
     lost = sorted(left_out & published.keys())
     if lost:
         raise ValueError(f"Published icons were left out: {lost[:5]}")
@@ -155,7 +162,7 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--published-bundle",
-        help="Data.zip of the latest release, required when item images are missing upstream",
+        help="Data.zip of the latest release, the same one the build was given",
     )
     return parser.parse_args()
 

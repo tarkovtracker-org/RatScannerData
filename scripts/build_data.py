@@ -400,13 +400,34 @@ def resolve_missing_items(
         f"Reused {len(reused_entries)} published icon(s); left out {len(left_out)} new item(s)",
         flush=True,
     )
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        print(
-            f"::warning title=Images missing at tarkov.dev::{len(reused_entries)} icon(s) reused "
-            f"from the published bundle, {len(left_out)} new item(s) left out",
-            flush=True,
-        )
     return reused_entries, left_out
+
+
+def placeholder_warnings(
+    placeholder_items: list[dict[str, str]], published_bundle: Path | None
+) -> list[str]:
+    """Name the published items that tarkov.dev has switched to its generic placeholder.
+
+    The placeholder is never packaged and the old icon no longer has a source, so such an item
+    loses its icon. Without a published bundle the loss cannot be ruled out, which is said too.
+    """
+
+    if not placeholder_items:
+        return []
+    if published_bundle is None:
+        return [
+            f"Not compared with a previous release: {len(placeholder_items)} item(s) have only "
+            "tarkov.dev's placeholder image and may have had an icon before"
+        ]
+    with zipfile.ZipFile(published_bundle, "r") as archive:
+        published_icons = load_published_icons(archive)
+    lost_ids = [item["id"] for item in placeholder_items if item["id"] in published_icons]
+    if not lost_ids:
+        return []
+    return [
+        f"Incomplete: {len(lost_ids)} item(s) from the previous release lost their icon because "
+        f"tarkov.dev now lists only its placeholder image: {', '.join(lost_ids)}"
+    ]
 
 
 def install_maps(data_directory: Path) -> dict[str, Any]:
@@ -525,6 +546,7 @@ def write_manifest(
     icon_entries: list[dict[str, Any]],
     other_entries: list[dict[str, Any]],
     skipped_items: list[dict[str, str]],
+    lost_icon_warnings: list[str],
 ) -> dict[str, Any]:
     content_entries = sorted(icon_entries + other_entries, key=lambda entry: entry["path"])
     source_counts = Counter(entry["source"] for entry in icon_entries)
@@ -541,6 +563,7 @@ def write_manifest(
             f"{reused_count} icon(s) were reused from the previous release because tarkov.dev "
             "returned no image"
         )
+    warnings.extend(lost_icon_warnings)
     manifest = {
         "schemaVersion": 1,
         "contentSha256": content_digest(content_entries),
@@ -694,7 +717,13 @@ def build(arguments: argparse.Namespace) -> Path:
         icon_entries=icon_entries,
         other_entries=other_entries,
         skipped_items=sorted(skipped_items + left_out_items, key=lambda item: item["id"]),
+        lost_icon_warnings=placeholder_warnings(skipped_items, arguments.published_bundle),
     )
+    for warning in manifest["warnings"]:
+        prefix = (
+            "::warning title=Data bundle::" if os.environ.get("GITHUB_ACTIONS") else "Warning: "
+        )
+        print(f"{prefix}{warning}", flush=True)
     archive_path = release_directory / "Data.zip"
     print("Creating deterministic Data.zip", flush=True)
     deterministic_zip(data_directory, archive_path)
