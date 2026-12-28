@@ -105,8 +105,8 @@ class DecoderTests(unittest.TestCase):
                 catalog_url=build_data.CATALOG_URL,
                 workers=1,
                 minimum_icons=1,
-                published_manifest=None,
-                max_missing_icons=25,
+                published_bundle=None,
+                max_missing_images=100,
             )
             archive = build_data.build(arguments)
             first = archive.read_bytes()
@@ -169,11 +169,35 @@ class MissingImageTests(unittest.TestCase):
     def url(item_id: str) -> str:
         return f"https://assets.tarkov.dev/{item_id}-base-image.webp"
 
+    def publish(self, item_ids: list[str], **changes: str) -> Path:
+        """Write a published bundle whose icons differ in colour from the upstream ones."""
+
+        png, *_ = build_data.png_from_image(image_bytes("RGBA", (90, 80, 70, 128)), "fixture")
+        path = self.root / "published.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            files = []
+            for item_id in item_ids:
+                archive.writestr(f"icons/{item_id}.png", png)
+                files.append(
+                    {
+                        "path": f"icons/{item_id}.png",
+                        "sha256": build_data.sha256_bytes(png),
+                        "size": len(png),
+                        "width": 64,
+                        "height": 64,
+                        "renderedSlots": {"width": 1, "height": 1},
+                        "source": self.url(item_id),
+                        **changes,
+                    }
+                )
+            archive.writestr("manifest.json", json.dumps({"files": files}))
+        return path
+
     def run_build(
         self,
         failures: dict[str, list[Exception]],
         published: list[str] | None,
-        max_missing_icons: int = 25,
+        max_missing_images: int = 100,
     ) -> Path:
         """Build items a, b and c, raising each item's queued failures before its image."""
 
@@ -199,11 +223,7 @@ class MissingImageTests(unittest.TestCase):
                 raise queued[url].pop(0)
             return sources.get(url) or image_bytes("RGBA", (10, 20, 30, 128))
 
-        manifest = None
-        if published is not None:
-            manifest = self.root / "published.json"
-            files = [{"path": f"icons/{item_id}.png"} for item_id in published]
-            manifest.write_text(json.dumps({"files": files}))
+        bundle = self.publish(published) if published is not None else None
         with (
             patch.object(build_data, "fetch_bytes", side_effect=fetch),
             patch.object(build_data, "OCR_LANGUAGES", {"eng": "eng"}),
@@ -217,8 +237,8 @@ class MissingImageTests(unittest.TestCase):
                     catalog_url=build_data.CATALOG_URL,
                     workers=2,
                     minimum_icons=1,
-                    published_manifest=manifest,
-                    max_missing_icons=max_missing_icons,
+                    published_bundle=bundle,
+                    max_missing_images=max_missing_images,
                 )
             )
 
@@ -247,13 +267,39 @@ class MissingImageTests(unittest.TestCase):
         )
         self.assertEqual((manifest["catalogItemCount"], manifest["iconCount"]), (3, 2))
         self.assertIn(self.url("c"), self.stderr.getvalue())
-        self.validate(archive, self.root / "published.json")
+        self.validate(archive, self.root / "published.zip")
 
-    def test_item_that_had_a_published_icon_stops_the_build(self) -> None:
-        self.assert_build_stops("lost their image: c", {"c": self.not_found()}, ["a", "b", "c"])
+    def test_published_icon_is_kept_when_its_upstream_image_is_gone(self) -> None:
+        archive = self.run_build({"c": self.not_found()}, ["a", "b", "c"])
+        with (
+            zipfile.ZipFile(archive) as bundle,
+            zipfile.ZipFile(self.root / "published.zip") as published,
+        ):
+            manifest = json.loads(bundle.read("manifest.json"))
+            self.assertEqual(bundle.read("icons/c.png"), published.read("icons/c.png"))
+            self.assertNotEqual(bundle.read("icons/a.png"), published.read("icons/a.png"))
+        reused = [e["path"] for e in manifest["files"] if e.get("reusedFromPublishedBundle")]
+        self.assertEqual(reused, ["icons/c.png"])
+        self.assertEqual((manifest["iconCount"], manifest["reusedIconCount"]), (3, 1))
+        self.assertEqual(manifest["skippedItems"], [])
+        self.validate(archive, self.root / "published.zip")
+        with self.assertRaisesRegex(ValueError, "need a published bundle"):
+            self.validate(archive, None)
+        self.publish(["c"], sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "Reused icons differ"):
+            self.validate(archive, self.root / "published.zip")
 
-    def test_missing_image_without_a_published_manifest_stops_the_build(self) -> None:
-        self.assert_build_stops("no published manifest", {"c": self.not_found()}, None)
+    def test_damaged_or_different_published_icon_stops_the_build(self) -> None:
+        for changes, message in (
+            ({"sha256": "0" * 64}, "checksum mismatch: c"),
+            ({"source": "https://assets.tarkov.dev/old.webp"}, "new image URL"),
+        ):
+            bundle = self.publish(["a", "c"], **changes)
+            with patch.object(self, "publish", return_value=bundle):
+                self.assert_build_stops(message, {"c": self.not_found()}, ["a", "c"])
+
+    def test_missing_image_without_a_published_bundle_stops_the_build(self) -> None:
+        self.assert_build_stops("no published bundle", {"c": self.not_found()}, None)
 
     def test_too_many_missing_images_stop_the_build(self) -> None:
         failures = {"b": self.not_found(), "c": self.not_found()}
@@ -271,21 +317,15 @@ class MissingImageTests(unittest.TestCase):
 
     def test_validator_rejects_a_lost_or_unexplained_item(self) -> None:
         archive = self.run_build({"c": self.not_found()}, ["a", "b"])
-        published = self.root / "published.json"
-        with self.assertRaisesRegex(ValueError, "need a published manifest"):
+        with self.assertRaisesRegex(ValueError, "need a published bundle"):
             self.validate(archive, None)
-        published.write_text(json.dumps({"files": [{"path": "icons/c.png"}]}))
-        with self.assertRaisesRegex(ValueError, "lost their image"):
-            self.validate(archive, published)
+        with self.assertRaisesRegex(ValueError, "Published icons were left out"):
+            self.validate(archive, self.publish(["c"]))
         with self.assertRaisesRegex(ValueError, "unknown reason"):
-            validate_archive.check_skipped_items([{"id": "c", "reason": "other"}], [], None)
+            validate_archive.check_against_published([{"id": "c", "reason": "x"}], {}, None)
 
-    def test_unusable_published_manifest_is_rejected(self) -> None:
-        path = self.root / "manifest.json"
-        for content in ("{}", "[]", '{"files": []}', "not json"):
-            path.write_text(content)
-            with self.assertRaises(ValueError):
-                build_data.load_published_icon_ids(path)
+    def test_published_bundle_without_icons_is_rejected(self) -> None:
+        self.assert_build_stops("lists no icons", {"c": self.not_found()}, [])
 
 
 if __name__ == "__main__":

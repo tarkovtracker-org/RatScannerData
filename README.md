@@ -16,12 +16,12 @@ incorrect scan results.
 An item whose image tarkov.dev answers with "not found", twice, is handled by what the
 latest release holds:
 
+- an item that already has a published icon keeps that exact icon, checked against the
+  published checksum and marked `reusedFromPublishedBundle` in the manifest;
 - a new item that never had an icon is left out, listed in the manifest's `skippedItems`
-  with the reason `upstream image not found`, and named in a workflow warning and the
-  release notes;
-- an item that already has a published icon stops the build, and so do more than 25 new
-  items without an image (`--max-missing-icons`);
-- without `--published-manifest`, as in a plain local build, any missing image stops it.
+  with the reason `upstream image not found`, and named in the release notes;
+- more than 100 missing images (`--max-missing-images`) stop the build;
+- without `--published-bundle`, as in a plain local build, any missing image stops it.
 
 Every other download, decoding or geometry failure still stops the build.
 

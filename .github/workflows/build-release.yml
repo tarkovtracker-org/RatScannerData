@@ -92,7 +92,7 @@ jobs:
           python -m compileall -q scripts
           python -m unittest discover -s scripts -p 'test_*.py' -q
 
-      - name: Fetch the published manifest
+      - name: Fetch the published bundle
         id: published
         env:
           GH_TOKEN: ${{ github.token }}
@@ -102,21 +102,21 @@ jobs:
           published="$RUNNER_TEMP/published"
           mkdir -p "$published"
           if gh release download --repo "$GITHUB_REPOSITORY" \
-              --pattern manifest.json --dir "$published"; then
-            echo "manifest=${published}/manifest.json" >> "$GITHUB_OUTPUT"
+              --pattern Data.zip --dir "$published"; then
+            echo "bundle=${published}/Data.zip" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::No published manifest. Any missing item image will stop this build."
+            echo "::warning::No published bundle. Any missing item image will stop this build."
           fi
 
       - name: Build Data.zip
         env:
-          PUBLISHED_MANIFEST: ${{ steps.published.outputs.manifest }}
-        run: python scripts/build_data.py ${PUBLISHED_MANIFEST:+--published-manifest "$PUBLISHED_MANIFEST"}
+          PUBLISHED_BUNDLE: ${{ steps.published.outputs.bundle }}
+        run: python scripts/build_data.py ${PUBLISHED_BUNDLE:+--published-bundle "$PUBLISHED_BUNDLE"}
 
       - name: Validate Data.zip independently
         env:
-          PUBLISHED_MANIFEST: ${{ steps.published.outputs.manifest }}
-        run: python scripts/validate_archive.py build/release/Data.zip ${PUBLISHED_MANIFEST:+--published-manifest "$PUBLISHED_MANIFEST"}
+          PUBLISHED_BUNDLE: ${{ steps.published.outputs.bundle }}
+        run: python scripts/validate_archive.py build/release/Data.zip ${PUBLISHED_BUNDLE:+--published-bundle "$PUBLISHED_BUNDLE"}
 
       - name: Retain validated bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

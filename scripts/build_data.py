@@ -326,50 +326,87 @@ def install_icons(
     return entries, missing_items
 
 
-def load_published_icon_ids(manifest_path: Path) -> set[str]:
-    """Return the item IDs that have an icon in an already published manifest."""
+def load_published_icons(archive: zipfile.ZipFile) -> dict[str, dict[str, Any]]:
+    """Return the manifest entries of a published bundle's icons, keyed by item ID."""
 
-    document = parse_json(manifest_path.read_bytes(), str(manifest_path))
+    document = parse_json(archive.read("manifest.json"), "published manifest.json")
     files = document.get("files") if isinstance(document, dict) else None
-    if not isinstance(files, list):
-        raise ValueError(f"Published manifest has no file list: {manifest_path}")
-    icon_ids = {
-        entry["path"].removeprefix("icons/").removesuffix(".png")
-        for entry in files
+    icons = {
+        entry["path"].removeprefix("icons/").removesuffix(".png"): entry
+        for entry in files or []
         if isinstance(entry, dict) and str(entry.get("path", "")).startswith("icons/")
     }
-    if not icon_ids:
-        raise ValueError(f"Published manifest lists no icons: {manifest_path}")
-    return icon_ids
+    if not icons:
+        raise ValueError("Published bundle lists no icons")
+    return icons
 
 
-def check_missing_items(
+def resolve_missing_items(
     missing_items: list[dict[str, str]],
-    published_icon_ids: set[str] | None,
+    items: list[dict[str, Any]],
+    icons_directory: Path,
+    published_bundle: Path | None,
     maximum_missing: int,
-) -> None:
-    """Stop the build unless every missing image is a new item that never had an icon."""
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Keep published icons whose upstream image is gone and return the new items left out.
+
+    An icon is reused only for the same item and the same source URL, byte for byte as published.
+    """
 
     if not missing_items:
-        return
+        return [], []
     for item in missing_items:
         print(f"Missing image: item {item['id']} from {item['source']}", file=sys.stderr)
     count = len(missing_items)
-    if published_icon_ids is None:
+    if published_bundle is None:
         raise ValueError(
-            f"{count} item image(s) are missing upstream and no published manifest was given "
-            "to show that they are new items"
-        )
-    lost = [item["id"] for item in missing_items if item["id"] in published_icon_ids]
-    if lost:
-        raise ValueError(
-            f"{len(lost)} item(s) in the published bundle lost their image: {', '.join(lost)}"
+            f"{count} item image(s) are missing upstream and no published bundle was given "
+            "to compare with"
         )
     if count > maximum_missing:
         raise ValueError(f"{count} item images are missing upstream; maximum is {maximum_missing}")
+
+    current_items = {item["id"]: item for item in items}
+    reused_entries: list[dict[str, Any]] = []
+    left_out: list[dict[str, str]] = []
+    with zipfile.ZipFile(published_bundle, "r") as archive:
+        published_icons = load_published_icons(archive)
+        for missing in missing_items:
+            item_id = missing["id"]
+            entry = published_icons.get(item_id)
+            if entry is None:
+                left_out.append(missing)
+                continue
+            if entry.get("source") != missing["source"]:
+                raise ValueError(f"Published item {item_id} has a new image URL without an image")
+            png = archive.read(f"icons/{item_id}.png")
+            if sha256_bytes(png) != entry.get("sha256"):
+                raise ValueError(f"Published icon checksum mismatch: {item_id}")
+            write_bytes_atomic(icons_directory / f"{item_id}.png", png)
+            declared_slots = {
+                "width": current_items[item_id]["declaredWidth"],
+                "height": current_items[item_id]["declaredHeight"],
+            }
+            reused_entries.append(
+                {
+                    **entry,
+                    "declaredSlots": declared_slots,
+                    "slotDimensionsMatch": entry["renderedSlots"] == declared_slots,
+                    "reusedFromPublishedBundle": True,
+                }
+            )
+
+    print(
+        f"Reused {len(reused_entries)} published icon(s); left out {len(left_out)} new item(s)",
+        flush=True,
+    )
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        for item in missing_items:
-            print(f"::warning title=Item left out::{item['id']} has no image upstream", flush=True)
+        print(
+            f"::warning title=Images missing at tarkov.dev::{len(reused_entries)} icon(s) reused "
+            f"from the published bundle, {len(left_out)} new item(s) left out",
+            flush=True,
+        )
+    return reused_entries, left_out
 
 
 def install_maps(data_directory: Path) -> dict[str, Any]:
@@ -497,6 +534,9 @@ def write_manifest(
         "catalogSha256": sha256_bytes(catalog_content),
         "catalogItemCount": len(icon_entries) + len(skipped_items),
         "iconCount": len(icon_entries),
+        "reusedIconCount": sum(
+            entry.get("reusedFromPublishedBundle", False) for entry in icon_entries
+        ),
         "skippedItemCount": len(skipped_items),
         "uniqueIconSourceCount": len(source_counts),
         "sharedIconSourceGroupCount": sum(count > 1 for count in source_counts.values()),
@@ -590,11 +630,6 @@ def build(arguments: argparse.Namespace) -> Path:
     output_directory = arguments.output.resolve()
     data_directory = output_directory / "Data"
     release_directory = output_directory / "release"
-    published_icon_ids = (
-        load_published_icon_ids(arguments.published_manifest)
-        if arguments.published_manifest
-        else None
-    )
     reset_output_directory(output_directory)
     data_directory.mkdir()
     release_directory.mkdir()
@@ -624,8 +659,16 @@ def build(arguments: argparse.Namespace) -> Path:
         f"{len({item['baseImageLink'] for item in items})} unique sources",
         flush=True,
     )
-    icon_entries, missing_items = install_icons(items, data_directory / "icons", arguments.workers)
-    check_missing_items(missing_items, published_icon_ids, arguments.max_missing_icons)
+    icons_directory = data_directory / "icons"
+    icon_entries, missing_items = install_icons(items, icons_directory, arguments.workers)
+    reused_entries, left_out_items = resolve_missing_items(
+        missing_items,
+        items,
+        icons_directory,
+        arguments.published_bundle,
+        arguments.max_missing_images,
+    )
+    icon_entries.extend(reused_entries)
     if len(icon_entries) < arguments.minimum_icons:
         raise ValueError(
             f"Only {len(icon_entries)} icons were generated; minimum is {arguments.minimum_icons}"
@@ -638,7 +681,7 @@ def build(arguments: argparse.Namespace) -> Path:
         catalog_content=catalog_content,
         icon_entries=icon_entries,
         other_entries=other_entries,
-        skipped_items=sorted(skipped_items + missing_items, key=lambda item: item["id"]),
+        skipped_items=sorted(skipped_items + left_out_items, key=lambda item: item["id"]),
     )
     archive_path = release_directory / "Data.zip"
     print("Creating deterministic Data.zip", flush=True)
@@ -651,7 +694,7 @@ def build(arguments: argparse.Namespace) -> Path:
     print(
         "Build complete: "
         f"{len(icon_entries)} icons ({len(skipped_items)} placeholders skipped, "
-        f"{len(missing_items)} without an upstream image), "
+        f"{len(left_out_items)} new items left out, {len(reused_entries)} icons reused), "
         f"content {manifest['contentSha256']}, "
         f"archive {archive_digest}",
         flush=True,
@@ -687,15 +730,15 @@ def parse_arguments() -> argparse.Namespace:
         help="Abort if the catalog contains fewer icons (default: 4000)",
     )
     parser.add_argument(
-        "--published-manifest",
+        "--published-bundle",
         type=Path,
-        help="manifest.json of the latest release; without it any missing image stops the build",
+        help="Data.zip of the latest release; without it any missing image stops the build",
     )
     parser.add_argument(
-        "--max-missing-icons",
+        "--max-missing-images",
         type=int,
-        default=25,
-        help="Abort if more new items than this have no upstream image (default: 25)",
+        default=100,
+        help="Abort if more item images than this are missing upstream (default: 100)",
     )
     return parser.parse_args()
 
