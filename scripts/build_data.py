@@ -348,7 +348,7 @@ def resolve_missing_items(
     published_bundle: Path | None,
     maximum_missing: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Keep published icons whose upstream image is gone and return the new items left out.
+    """Keep published icons that upstream no longer serves and return the new items left out.
 
     An icon is reused only for the same item and the same source URL, byte for byte as published.
     """
