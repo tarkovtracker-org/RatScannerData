@@ -32,6 +32,7 @@ def sha256_bytes(content: bytes) -> str:
 def check_against_published(
     skipped_items: list[object],
     entries: dict[str, dict],
+    warnings: list[str],
     published_bundle: str | None,
 ) -> None:
     """Accept left-out and reused items only when the published bundle backs them up."""
@@ -50,6 +51,12 @@ def check_against_published(
     reused = {path for path, entry in entries.items() if entry.get("reusedFromPublishedBundle")}
     if not left_out and not reused:
         return
+    if len(warnings) != bool(left_out) + bool(reused):
+        raise ValueError("Manifest warnings do not cover the left-out and reused items")
+    named = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(warnings)))
+    unnamed = sorted(path for path in left_out if PurePosixPath(path).stem not in named)
+    if unnamed:
+        raise ValueError(f"Left-out items are not named in the warnings: {unnamed[:5]}")
     if published_bundle is None:
         raise ValueError("Left-out or reused items need a published bundle to compare with")
     with zipfile.ZipFile(published_bundle, "r") as archive:
@@ -111,7 +118,9 @@ def validate_archive(path: str, minimum_icons: int, published_bundle: str | None
             for entry in manifest.get("files", [])
             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
         }
-        check_against_published(skipped_items, entries, published_bundle)
+        check_against_published(
+            skipped_items, entries, manifest.get("warnings", []), published_bundle
+        )
         for icon_name in icon_names:
             content = archive.read(icon_name)
             if not content.startswith(b"\x89PNG\r\n\x1a\n"):

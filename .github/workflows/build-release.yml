@@ -177,12 +177,9 @@ jobs:
           Sources and checksums are recorded in manifest.json. Item images are
           third-party, game-derived assets obtained through tarkov.dev for
           item-recognition compatibility. See THIRD_PARTY_NOTICES.md."
-          left_out="$(jq -r '.skippedItems[]
-            | select(.reason == "upstream image not found") | "- " + .id' \
-            build/release/manifest.json)"
-          if [[ -n "$left_out" ]]; then
-            notes+=$'\n\nNew items left out because tarkov.dev has no image for them yet:\n'
-            notes+="$left_out"
+          warnings="$(jq -r '.warnings[] | "- " + .' build/release/manifest.json)"
+          if [[ -n "$warnings" ]]; then
+            notes+=$'\n\n**Warnings**\n\n'"$warnings"
           fi
           args=(
             release create "$tag"

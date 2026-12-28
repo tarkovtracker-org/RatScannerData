@@ -528,15 +528,26 @@ def write_manifest(
 ) -> dict[str, Any]:
     content_entries = sorted(icon_entries + other_entries, key=lambda entry: entry["path"])
     source_counts = Counter(entry["source"] for entry in icon_entries)
+    reused_count = sum(entry.get("reusedFromPublishedBundle", False) for entry in icon_entries)
+    left_out_ids = [item["id"] for item in skipped_items if item["reason"] == MISSING_IMAGE_REASON]
+    warnings = []
+    if left_out_ids:
+        warnings.append(
+            f"Incomplete: {len(left_out_ids)} new item(s) have no icon because tarkov.dev "
+            f"returned no image: {', '.join(left_out_ids)}"
+        )
+    if reused_count:
+        warnings.append(
+            f"{reused_count} icon(s) were reused from the previous release because tarkov.dev "
+            "returned no image"
+        )
     manifest = {
         "schemaVersion": 1,
         "contentSha256": content_digest(content_entries),
         "catalogSha256": sha256_bytes(catalog_content),
         "catalogItemCount": len(icon_entries) + len(skipped_items),
         "iconCount": len(icon_entries),
-        "reusedIconCount": sum(
-            entry.get("reusedFromPublishedBundle", False) for entry in icon_entries
-        ),
+        "reusedIconCount": reused_count,
         "skippedItemCount": len(skipped_items),
         "uniqueIconSourceCount": len(source_counts),
         "sharedIconSourceGroupCount": sum(count > 1 for count in source_counts.values()),
@@ -551,6 +562,7 @@ def write_manifest(
             "ocr": f"{TESSDATA_BASE_URL}/",
         },
         "skippedItems": skipped_items,
+        "warnings": warnings,
         "files": content_entries,
     }
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")

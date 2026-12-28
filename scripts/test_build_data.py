@@ -266,6 +266,13 @@ class MissingImageTests(unittest.TestCase):
             [{"id": "c", "reason": "upstream image not found", "source": self.url("c")}],
         )
         self.assertEqual((manifest["catalogItemCount"], manifest["iconCount"]), (3, 2))
+        self.assertEqual(len(manifest["warnings"]), 1)
+        self.assertRegex(manifest["warnings"][0], r"^Incomplete: 1 new item.*: c$")
+        for warnings in ([], ["Incomplete: something else"]):
+            with self.assertRaisesRegex(ValueError, "warnings"):
+                validate_archive.check_against_published(
+                    manifest["skippedItems"], {}, warnings, str(self.root / "published.zip")
+                )
         self.assertIn(self.url("c"), self.stderr.getvalue())
         self.validate(archive, self.root / "published.zip")
 
@@ -281,6 +288,8 @@ class MissingImageTests(unittest.TestCase):
         reused = [e["path"] for e in manifest["files"] if e.get("reusedFromPublishedBundle")]
         self.assertEqual(reused, ["icons/c.png"])
         self.assertEqual((manifest["iconCount"], manifest["reusedIconCount"]), (3, 1))
+        self.assertEqual(len(manifest["warnings"]), 1)
+        self.assertRegex(manifest["warnings"][0], r"^1 icon\(s\) were reused")
         self.assertEqual(manifest["skippedItems"], [])
         self.validate(archive, self.root / "published.zip")
         with self.assertRaisesRegex(ValueError, "need a published bundle"):
@@ -309,7 +318,8 @@ class MissingImageTests(unittest.TestCase):
         archive = self.run_build({"c": self.not_found(1)}, None)
         with zipfile.ZipFile(archive) as bundle:
             self.assertIn("icons/c.png", bundle.namelist())
-            self.assertEqual(json.loads(bundle.read("manifest.json"))["skippedItems"], [])
+            manifest = json.loads(bundle.read("manifest.json"))
+            self.assertEqual((manifest["skippedItems"], manifest["warnings"]), ([], []))
 
     def test_any_other_download_failure_stops_the_build(self) -> None:
         failures = {"c": [build_data.DownloadError("HTTP 503 for c")]}
@@ -322,7 +332,7 @@ class MissingImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Published icons were left out"):
             self.validate(archive, self.publish(["c"]))
         with self.assertRaisesRegex(ValueError, "unknown reason"):
-            validate_archive.check_against_published([{"id": "c", "reason": "x"}], {}, None)
+            validate_archive.check_against_published([{"id": "c", "reason": "x"}], {}, [], None)
 
     def test_published_bundle_without_icons_is_rejected(self) -> None:
         self.assert_build_stops("lists no icons", {"c": self.not_found()}, [])
