@@ -11,7 +11,27 @@ publishes the result as a single `Data.zip` release asset.
 Catalog entries that still point to tarkov.dev's generic unknown-item
 placeholder are recorded in the manifest and omitted from template matching.
 Publishing the same placeholder under many item IDs would create ambiguous,
-incorrect scan results.
+incorrect scan results. When an item that has an icon in the latest release is
+switched to the placeholder, it loses that icon, and the manifest's `warnings`
+and the release notes name it. Without `--published-bundle` that comparison is
+not possible, and the warning says so.
+
+An item whose image tarkov.dev answers with "not found", twice, is handled by what the
+latest release holds:
+
+- an item that already has a published icon from the same image URL keeps that exact icon,
+  checked against the published checksum and marked `reusedFromPublishedBundle` in the
+  manifest;
+- an item with a published icon whose image URL has changed stops the build, because the
+  published icon may no longer be right;
+- a new item that never had an icon is left out and listed in the manifest's `skippedItems`
+  with the reason `upstream image not found`;
+- the manifest's `warnings` and the release notes say how many icons were reused and which
+  new items were left out;
+- more than 100 missing images (`--max-missing-images`) stop the build;
+- without `--published-bundle`, as in a plain local build, any missing image stops it.
+
+Every other download, decoding or geometry failure still stops the build.
 
 ## Bundle contents
 

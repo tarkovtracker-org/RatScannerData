@@ -92,11 +92,31 @@ jobs:
           python -m compileall -q scripts
           python -m unittest discover -s scripts -p 'test_*.py' -q
 
+      - name: Fetch the published bundle
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="$RUNNER_TEMP/published"
+          mkdir -p "$published"
+          if gh release download --repo "$GITHUB_REPOSITORY" \
+              --pattern Data.zip --dir "$published"; then
+            echo "bundle=${published}/Data.zip" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No published bundle. Any missing item image will stop this build."
+          fi
+
       - name: Build Data.zip
-        run: python scripts/build_data.py
+        env:
+          PUBLISHED_BUNDLE: ${{ steps.published.outputs.bundle }}
+        run: python scripts/build_data.py ${PUBLISHED_BUNDLE:+--published-bundle "$PUBLISHED_BUNDLE"}
 
       - name: Validate Data.zip independently
-        run: python scripts/validate_archive.py build/release/Data.zip
+        env:
+          PUBLISHED_BUNDLE: ${{ steps.published.outputs.bundle }}
+        run: python scripts/validate_archive.py build/release/Data.zip ${PUBLISHED_BUNDLE:+--published-bundle "$PUBLISHED_BUNDLE"}
 
       - name: Retain validated bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -157,6 +177,10 @@ jobs:
           Sources and checksums are recorded in manifest.json. Item images are
           third-party, game-derived assets obtained through tarkov.dev for
           item-recognition compatibility. See THIRD_PARTY_NOTICES.md."
+          warnings="$(jq -r '.warnings[] | "- " + .' build/release/manifest.json)"
+          if [[ -n "$warnings" ]]; then
+            notes+=$'\n\n**Warnings**\n\n'"$warnings"
+          fi
           args=(
             release create "$tag"
             build/release/Data.zip

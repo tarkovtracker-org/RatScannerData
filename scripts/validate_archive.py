@@ -11,6 +11,9 @@ import sys
 import zipfile
 from pathlib import PurePosixPath
 
+MISSING_IMAGE_REASON = "upstream image not found"
+PLACEHOLDER_REASON = "generic unknown-item placeholder"
+KNOWN_SKIP_REASONS = {PLACEHOLDER_REASON, MISSING_IMAGE_REASON}
 SAFE_ICON = re.compile(r"^icons/[A-Za-z0-9_-]+\.png$")
 REQUIRED = {
     "maps.json",
@@ -27,7 +30,56 @@ def sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def validate_archive(path: str, minimum_icons: int) -> None:
+def check_against_published(
+    skipped_items: list[object],
+    entries: dict[str, dict],
+    warnings: list[str],
+    published_bundle: str | None,
+) -> None:
+    """Accept left-out and reused items only when the published bundle backs them up."""
+
+    left_out = set()
+    placeholders = set()
+    for item in skipped_items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise ValueError(f"Invalid skipped item: {item!r}")
+        path = f"icons/{item['id']}.png"
+        if item.get("reason") not in KNOWN_SKIP_REASONS:
+            raise ValueError(f"Item {item['id']} was skipped for an unknown reason")
+        if path in entries:
+            raise ValueError(f"Item {item['id']} is both skipped and present")
+        if item["reason"] == MISSING_IMAGE_REASON:
+            left_out.add(path)
+        else:
+            placeholders.add(path)
+    reused = {path for path, entry in entries.items() if entry.get("reusedFromPublishedBundle")}
+    published: dict[str, str] = {}
+    if published_bundle is not None:
+        with zipfile.ZipFile(published_bundle, "r") as archive:
+            published = {
+                entry["path"]: entry["sha256"]
+                for entry in json.loads(archive.read("manifest.json"))["files"]
+            }
+    elif left_out or reused:
+        raise ValueError("Left-out or reused items need a published bundle to compare with")
+    # Without a published bundle, any placeholder item may have lost an icon.
+    replaced = placeholders & published.keys() if published_bundle else placeholders
+    if len(warnings) != bool(left_out) + bool(reused) + bool(replaced):
+        raise ValueError("Manifest warnings do not match the left-out, reused and lost icons")
+    named = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(warnings)))
+    must_name = left_out | (replaced if published_bundle else set())
+    unnamed = sorted(path for path in must_name if PurePosixPath(path).stem not in named)
+    if unnamed:
+        raise ValueError(f"Items without an icon are not named in the warnings: {unnamed[:5]}")
+    lost = sorted(left_out & published.keys())
+    if lost:
+        raise ValueError(f"Published icons were left out: {lost[:5]}")
+    changed = sorted(p for p in reused if entries[p].get("sha256") != published.get(p))
+    if changed:
+        raise ValueError(f"Reused icons differ from the published bundle: {changed[:5]}")
+
+
+def validate_archive(path: str, minimum_icons: int, published_bundle: str | None = None) -> None:
     with zipfile.ZipFile(path, "r") as archive:
         invalid = archive.testzip()
         if invalid:
@@ -73,6 +125,9 @@ def validate_archive(path: str, minimum_icons: int) -> None:
             for entry in manifest.get("files", [])
             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
         }
+        check_against_published(
+            skipped_items, entries, manifest.get("warnings", []), published_bundle
+        )
         for icon_name in icon_names:
             content = archive.read(icon_name)
             if not content.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -105,13 +160,17 @@ def parse_arguments() -> argparse.Namespace:
         default=4_000,
         help="Minimum accepted icon count (default: 4000)",
     )
+    parser.add_argument(
+        "--published-bundle",
+        help="Data.zip of the latest release, the same one the build was given",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     try:
         arguments = parse_arguments()
-        validate_archive(arguments.archive, arguments.minimum_icons)
+        validate_archive(arguments.archive, arguments.minimum_icons, arguments.published_bundle)
     except Exception as error:
         print(f"Validation failed: {error}", file=sys.stderr)
         raise
