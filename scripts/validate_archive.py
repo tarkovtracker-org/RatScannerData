@@ -62,12 +62,15 @@ def check_against_published(
             }
     elif left_out or reused:
         raise ValueError("Left-out or reused items need a published bundle to compare with")
-    # Without a published bundle, any placeholder item may have lost an icon.
-    replaced = placeholders & published.keys() if published_bundle else placeholders
-    if len(warnings) != bool(left_out) + bool(reused) + bool(replaced):
+    published_icons = {path for path in published if path.startswith("icons/")}
+    replaced = published_icons & placeholders
+    removed = published_icons - placeholders - left_out - entries.keys()
+    # Without a published bundle, the one warning says that lost icons could not be listed.
+    kinds = (left_out, reused, replaced, removed, published_bundle is None)
+    if len(warnings) != sum(map(bool, kinds)):
         raise ValueError("Manifest warnings do not match the left-out, reused and lost icons")
     named = set(re.findall(r"[A-Za-z0-9_-]+", " ".join(warnings)))
-    must_name = left_out | (replaced if published_bundle else set())
+    must_name = left_out | replaced | removed
     unnamed = sorted(path for path in must_name if PurePosixPath(path).stem not in named)
     if unnamed:
         raise ValueError(f"Items without an icon are not named in the warnings: {unnamed[:5]}")

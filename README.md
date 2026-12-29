@@ -12,9 +12,10 @@ Catalog entries that still point to tarkov.dev's generic unknown-item
 placeholder are recorded in the manifest and omitted from template matching.
 Publishing the same placeholder under many item IDs would create ambiguous,
 incorrect scan results. When an item that has an icon in the latest release is
-switched to the placeholder, it loses that icon, and the manifest's `warnings`
-and the release notes name it. Without `--published-bundle` that comparison is
-not possible, and the warning says so.
+switched to the placeholder, or is no longer in the catalog at all, it loses
+that icon, and the manifest's `warnings` and the release notes name it. Neither
+stops the build, because items also leave the catalog for good reasons. Without
+`--published-bundle` that comparison is not possible, and a warning says so.
 
 An item whose image tarkov.dev answers with "not found", twice, is handled by what the
 latest release holds:
