@@ -117,7 +117,7 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(manifest["iconCount"], 1)
                 self.assertEqual(manifest["skippedItemCount"], 1)
                 self.assertEqual(len(manifest["warnings"]), 1)
-                self.assertRegex(manifest["warnings"][0], r"^Not compared .*: 1 item\(s\)")
+                self.assertRegex(manifest["warnings"][0], r"^Not compared with a previous release")
                 icon = next(
                     entry for entry in manifest["files"] if entry["path"].startswith("icons/")
                 )
@@ -278,10 +278,11 @@ class MissingImageTests(unittest.TestCase):
         self.assertEqual((manifest["catalogItemCount"], manifest["iconCount"]), (3, 2))
         self.assertEqual(len(manifest["warnings"]), 1)
         self.assertRegex(manifest["warnings"][0], r"^Incomplete: 1 new item.*: c$")
+        entries = {entry["path"]: entry for entry in manifest["files"]}
         for warnings in ([], ["Incomplete: something else"]):
             with self.assertRaisesRegex(ValueError, "warnings"):
                 validate_archive.check_against_published(
-                    manifest["skippedItems"], {}, warnings, str(self.root / "published.zip")
+                    manifest["skippedItems"], entries, warnings, str(self.root / "published.zip")
                 )
         self.assertIn(self.url("c"), self.stderr.getvalue())
         self.validate(archive, self.root / "published.zip")
@@ -325,7 +326,7 @@ class MissingImageTests(unittest.TestCase):
         self.assert_build_stops("maximum is 1", failures, ["a"], 1)
 
     def test_image_found_on_the_second_check_is_included(self) -> None:
-        archive = self.run_build({"c": self.not_found(1)}, None)
+        archive = self.run_build({"c": self.not_found(1)}, ["a", "b"])
         with zipfile.ZipFile(archive) as bundle:
             self.assertIn("icons/c.png", bundle.namelist())
             manifest = json.loads(bundle.read("manifest.json"))
@@ -354,10 +355,11 @@ class MissingImageTests(unittest.TestCase):
         self.assertRegex(manifest["warnings"][0], r"^Incomplete: 1 item.*placeholder image: b$")
         published = self.root / "published.zip"
         self.validate(archive, published)
+        entries = {entry["path"]: entry for entry in manifest["files"]}
         for warnings in ([], ["Incomplete: something else"]):
             with self.assertRaisesRegex(ValueError, "warnings"):
                 validate_archive.check_against_published(
-                    manifest["skippedItems"], {}, warnings, str(published)
+                    manifest["skippedItems"], entries, warnings, str(published)
                 )
 
     def test_placeholder_that_never_had_an_icon_needs_no_warning(self) -> None:
@@ -367,6 +369,31 @@ class MissingImageTests(unittest.TestCase):
         self.validate(archive, self.root / "published.zip")
         with self.assertRaisesRegex(ValueError, "warnings"):
             self.validate(archive, None)
+
+    def test_published_item_gone_from_the_catalog_is_named_in_a_warning(self) -> None:
+        archive = self.run_build({}, ["a", "b", "c", "gone-1", "gone-2"])
+        with zipfile.ZipFile(archive) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            self.assertNotIn("icons/gone-1.png", bundle.namelist())
+        self.assertEqual((manifest["iconCount"], manifest["skippedItems"]), (3, []))
+        self.assertEqual(len(manifest["warnings"]), 1)
+        self.assertRegex(manifest["warnings"][0], r"^Removed: 2 item.*them: gone-1, gone-2$")
+        published = self.root / "published.zip"
+        self.validate(archive, published)
+        entries = {entry["path"]: entry for entry in manifest["files"]}
+        for warnings in ([], ["Removed: 1 item(s): gone-1"]):
+            with self.assertRaisesRegex(ValueError, "warnings"):
+                validate_archive.check_against_published([], entries, warnings, str(published))
+
+    def test_every_kind_of_lost_icon_gets_its_own_warning(self) -> None:
+        archive = self.run_build({"a": self.not_found()}, ["b", "gone"], placeholders="b")
+        with zipfile.ZipFile(archive) as bundle:
+            warnings = json.loads(bundle.read("manifest.json"))["warnings"]
+        self.assertEqual(
+            [(w.split(":")[0], w.rsplit(": ")[-1]) for w in warnings],
+            [("Incomplete", "a"), ("Incomplete", "b"), ("Removed", "gone")],
+        )
+        self.validate(archive, self.root / "published.zip")
 
     def test_reused_and_placeholder_items_each_get_a_warning(self) -> None:
         archive = self.run_build({"a": self.not_found()}, ["a", "c"], placeholders="c")
